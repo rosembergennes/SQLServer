@@ -1,0 +1,710 @@
+
+
+C:\VMS\LAB_SQLSERVER_ALWAYSON\
+C:\VMS\LAB_SQLSERVER_ALWAYSON\SQL02\
+C:\VMS\LAB_SQLSERVER_ALWAYSON\SQL01\
+
+
+C:\VMS\Lab01
+
+administrator@ALWAYSON.local
+
+Função	Nome	Endereço / porta
+Controlador de domínio e DNS	LAB-SQLSEVER-DOMAIN	192.168.1.120
+Réplica 1	LAB-SQL01	192.168.1.121
+Réplica 2	LAB-SQL02	192.168.1.122
+Cluster WSFC	SQLCLUSTER	192.168.1.123
+Listener	SQL-LISTENER	192.168.1.124:1433
+Endpoint HADR	Hadr_endpoint	TCP 5022
+
+
+| --------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------- |
+| Tipo / Arquitetura                      | Como funciona                                                                              | Exemplo de uso              |
+| --------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------- |
+| **Failover Cluster tradicional**        | Dois ou mais servidores formam um cluster e os serviços podem mudar de nó em caso de falha | File Server, aplicações     |
+| **Failover Cluster com Shared Storage** | Os nós compartilham o mesmo armazenamento, como SAN/iSCSI                                  | SQL Server FCI              |
+| **Failover Cluster sem Shared Storage** | Cada servidor possui seu próprio armazenamento e os dados são replicados pela aplicação    | SQL Server Always On AG     |
+| **Stretch Cluster**                     | Os nós ficam distribuídos entre dois locais/datacenters                                    | Disaster Recovery           |
+| **Hyper-V Failover Cluster**            | Hosts Hyper-V fazem parte do cluster e as VMs podem migrar entre os hosts                  | Alta disponibilidade de VMs |
+| **Scale-Out File Server (SOFS)**        | Vários nós fornecem acesso simultâneo a armazenamento baseado em SMB                       | Hyper-V e aplicações        |
+| --------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------- |
+
+
+1. SQL Server Failover Cluster Instance (FCI)
+
+          WSFC
+       /        \
+   SQL01        SQL02
+       \        /
+      Storage
+      Compartilhado
+
+A instância inteira do SQL Server faz failover. 
+Normalmente existe armazenamento compartilhado.
+
+Always On Availability Groups (AG) — que é justamente o seu laboratório atual:
+
+                 WSFC
+              /        \
+           SQL01        SQL02
+          PRIMARY      SECONDARY
+             |             |
+          Banco A  --->  Banco A
+              replicação
+
+               Listener
+                  |
+             Aplicações
+			 
+			 
+==============================================================================
+
+Entendendo a estrutura logica do Laboratorio :
+
+O WSFC é a camada de alta disponibilidade do Windows que monitora os servidores do cluster e coordena o failover.
+No SQL Server Always On, ele trabalha em conjunto com o Availability Group para determinar qual réplica está ativa.
+
+                 WSFC
+          ┌────────┴─────────┐
+          │                  │
+      LAB-SQL01          LAB-SQL02
+          │                  │
+          └───────┬──────────┘
+                  │
+               Quorum
+                  │
+               Witness
+                  │
+          Availability Group
+              AG-SQLLAB
+                  │
+               Listener
+          SQL-LISTENER
+	  
+	  
+
+O Witness faz parte do mecanismo de quorum do WSFC.
+Já o Listener pertence à solução de Availability Group do SQL Server, mas seus recursos de nome de rede e endereço IP são gerenciados pelo WSFC		 
+============================================================================================================================================================
+	  
+Execute primeiro no LAB-SQL01
+Install-WindowsFeature Failover-Clustering -IncludeManagementTools
+Restart-Computer		 
+
+Depois no LAB-SQL02
+Install-WindowsFeature Failover-Clustering -IncludeManagementTools
+Restart-Computer	
+
+Neste momento instalamos o recurso Windows Server Failover Clustering nos servidores que serão os nós do cluster. 
+O recurso está instalado, mas o cluster ainda não foi configurado nem criado.
+
+Vamos criar o cluster
+No LAB-SQL01
+New-Cluster -Name "SQLCLUSTER" -Node "LAB-SQL01","LAB-SQL02"  -StaticAddress "192.168.1.123" -NoStorage
+
+Depois da criação, valide o objeto do cluster, o estado dos nós e o registro DNS:
+
+Get-Cluster
+Get-ClusterNode
+Resolve-DnsName SQLCLUSTER.ALWAYSON.LOCAL
+
+
+Vamos verificar se a criação do WSFC também criou corretamente o objeto de computador SQLCLUSTER no Active Directory.
+Esse objeto será utilizado posteriormente para concedermos acesso ao compartilhamento do File Share Witness
+* No controlador de domínio, abra:
+Server Manager → Tools → Active Directory Users and Computers
+Procure pelo computador:
+SQLCLUSTER
+==> O nome técnico desse objeto é CNO — Cluster Name Object (Cluster Name Object).
+
+============================================================================================================================================================
+
+Configurar o quorum e o witness
+O Windows Server Failover Clustering oferece as seguintes alternativas:
+•	File Share Witness: compartilhamento de rede;  ==> Nosso Laboratorio
+•	Cloud Witness: armazenamento no Azure; 
+•	Disk Witness: disco compartilhado; 
+•	No Witness: possível em algumas configurações, mas não é o ideal para dois nós. 
+
+Como nosso cluster possui dois nós, vamos configurar um File Share Witness para auxiliar o WSFC na manutenção do quorum. 
+Para isso, criamos uma pasta em um terceiro servidor (VAMOS USAR O SERVIDOR DE DOMINIO), fora dos nós do cluster, 
+compartilhamos essa pasta e configuramos o WSFC para utilizá-la como Witness.
+
+O Witness mantém uma pequena quantidade de informações usadas pelo cluster para arbitragem.
+Portanto, a função da pasta é simplesmente fornecer um compartilhamento independente e acessível pelo WSFC.
+
+No SERVIDOR DE DOMINIO :
+New-Item -Path "C:\ClusterWitness" -ItemType Directory -Force
+* Depois, criamos o compartilhamento SMB:
+New-SmbShare -Name "ClusterWitness"  -Path "C:\ClusterWitness"  -FullAccess 'ALWAYSON\SQLCLUSTER$','ALWAYSON\Domain Admins'
+* Configure as permissões NTFS da pasta:
+icacls "C:\ClusterWitness" /grant 'ALWAYSON\SQLCLUSTER$:(OI)(CI)F'
+icacls "C:\ClusterWitness" /grant 'ALWAYSON\Domain Admins:(OI)(CI)F'
+* Valide as permissões:
+icacls "C:\ClusterWitness"
+A listagem deve incluir:
+							ALWAYSON\SQLCLUSTER$
+							ALWAYSON\Domain Admins
+Permissões SMB:
+Get-SmbShare -Name ClusterWitness
+
+
+Até aqui você apenas preparou a pasta e o compartilhamento. 
+O WSFC ainda não está usando essa pasta como Witness.
+A etapa final deve ser executada em um dos nós do cluster, por exemplo no LAB-SQL01:
+Set-ClusterQuorum -Cluster "SQLCLUSTER" -FileShareWitness "\\LAB-SQLSEVER-DOMAIN\ClusterWitness"
+
+* Depois confirme:
+Get-ClusterQuorum
+Você deve ver algo indicando:
+QuorumResource
+--------------
+File Share Witness
+
+
+============================================================================================================================================================
+Neste video: 
+
+1.) Corrigir configuração SLQ SERVER CLONAGEM
+2.) Liberar o Firewall 
+3.) Criar as contas do DBA e a conta de serviços
+4.) Configurar a conta de serviço do SQL Server
+5.) Criando o usuario DBA ([ALWAYSON\dba_lab)
+6.) Confirgura / Habilitar Always On High Availability
+
+1.)
+SELECT
+    @@SERVERNAME AS ServerName,
+    SERVERPROPERTY('MachineName') AS MachineName,
+    SERVERPROPERTY('ServerName') AS SQLServerName;
+
+EXEC sp_dropserver 'NOME ANTIGO';
+GO
+EXEC sp_addserver 'LAB-SQL01', 'local';
+GO
+
+2.)
+No Power Shell Execute nos dois servidores SqlServer Lab01 e Lba02
+New-NetFirewallRule -DisplayName "SQL Server TCP 1433" -Direction Inbound  -Protocol TCP  -LocalPort 1433   -Action Allow
+Get-NetFirewallRule -DisplayName "SQL Server TCP 1433"
+
+
+New-NetFirewallRule -DisplayName "Always On Endpoint 5022" -Direction Inbound  -Protocol TCP  -LocalPort 5022  -Action Allow
+Get-NetFirewallRule -DisplayName "Always On Endpoint 5022"
+
+OBS ==> Muito cuidado para não criar duas vezes a mesma regra.
+
+3.) 
+Set-ExecutionPolicy -Scope Process Bypass
+cd C:\Temp
+.\cria_contas.ps1
+No Power Shell Execute nos dois servidores SqlServer Lab01 e Lba02
+Add-LocalGroupMember `
+    -Group "Administrators" `
+    -Member "ALWAYSON\dba_lab"
+
+Add-LocalGroupMember `
+    -Group "Remote Desktop Users" `
+    -Member "ALWAYSON\dba_lab"
+
+Write-Host ""
+Write-Host "Administrators:"
+Get-LocalGroupMember -Group "Administrators"
+
+Write-Host ""
+Write-Host "Remote Desktop Users:"
+Get-LocalGroupMember -Group "Remote Desktop Users"
+
+4.) No SQL Server Configuration Manager:
+SQL Server Services
+   ↓
+SQL Server (MSSQLSERVER)
+   ↓
+Properties
+   ↓
+Log On
+Get-CimInstance Win32_Service -Filter "Name='MSSQLSERVER'" |
+Select-Object Name, StartName, State
+
+
+5.)
+
+USE [master];
+GO
+
+CREATE LOGIN [ALWAYSON\dba_lab]
+FROM WINDOWS;
+GO
+
+ALTER SERVER ROLE [sysadmin]
+ADD MEMBER [ALWAYSON\dba_lab];
+GO
+
+
+6.)
+Execute o procedimento nos dois servidores SqlServer Lab01 e Lba02
+
+No Sql Server Configuration Manager
+
+SQL Server Services
+        ↓
+SQL Server (MSSQLSERVER)
+        ↓
+Properties
+        ↓
+Always On High Availability
+Marque ☑ Enable Always On Availability Groups
+
+Reinicie o serviço do Sql Server nos dois servidores SqlServer Lab01 e Lba02
+
+Entre no Sql manager e valide :
+ 
+SELECT
+    @@SERVERNAME AS Servidor,
+    SERVERPROPERTY('IsHadrEnabled') AS AlwaysOnHabilitado;
+GO
+
+Vamos criar o endpoint HADR nos dois servidores.
+Execute nos dois servidores SqlServer Lab01 e Lba02:
+CREATE ENDPOINT [Hadr_endpoint]
+STATE = STARTED
+AS TCP
+(
+    LISTENER_PORT = 5022,
+    LISTENER_IP = ALL
+)
+FOR DATABASE_MIRRORING
+(
+    AUTHENTICATION = WINDOWS NEGOTIATE,
+    ENCRYPTION = REQUIRED ALGORITHM AES,
+    ROLE = ALL
+);
+GO
+
+Para Validar
+
+SELECT
+    e.name AS EndpointName,
+    e.state_desc AS State,
+    e.type_desc AS EndpointType,
+    dme.role_desc AS Role,
+    dme.connection_auth_desc AS Authentication,
+    dme.is_encryption_enabled AS EncryptionEnabled,
+    te.port AS Port
+FROM sys.database_mirroring_endpoints AS dme
+INNER JOIN sys.endpoints AS e
+    ON dme.endpoint_id = e.endpoint_id
+INNER JOIN sys.tcp_endpoints AS te
+    ON e.endpoint_id = te.endpoint_id;
+GO
+
+
+Esse script permite que a conta ALWAYSON\svc_sqlserver seja reconhecida pelo SQL Server e 
+tenha permissão para usar o endpoint do Always On. 
+Assim, os servidores LAB-SQL01 e LAB-SQL02 conseguem 
+se comunicar pela porta 5022 para manter os bancos sincronizados.
+
+USE [master];
+GO
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.server_principals
+    WHERE name = N'ALWAYSON\svc_sqlserver'
+)
+BEGIN
+    CREATE LOGIN [ALWAYSON\svc_sqlserver]
+    FROM WINDOWS;
+END
+GO
+
+GRANT CONNECT ON ENDPOINT::[Hadr_endpoint]
+TO [ALWAYSON\svc_sqlserver];
+GO
+
+Ultima verificacao antes de criar o banco :
+No PowerShell LAB-SQL01
+Test-NetConnection LAB-SQL02 -Port 5022
+No PowerShell LAB-SQL02
+Test-NetConnection LAB-SQL01 -Port 5022
+
+Testar o endpoint está iniciado nos dois SQL Servers:
+SELECT
+    name,
+    state_desc
+FROM sys.database_mirroring_endpoints;
+GO
+
+Criando o banco :
+-- > Cria somente no LAB-SQL01
+USE [master];
+GO
+CREATE DATABASE [DB_ALWAYS_ON];
+GO
+-- > Criando tabela
+USE [DB_ALWAYS_ON];
+GO
+
+CREATE TABLE dbo.TesteAlwaysOn
+(
+    id INT IDENTITY(1,1) PRIMARY KEY,
+    descricao VARCHAR(200) NOT NULL,
+    servidor VARCHAR(128) NOT NULL,
+    data_cadastro DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+);
+GO
+
+-- > insert 
+
+INSERT INTO dbo.TesteAlwaysOn
+(
+    descricao,
+    servidor
+)
+VALUES
+(
+    'Registro criado antes da configuracao do Availability Group',
+    @@SERVERNAME
+);
+GO
+
+-- > Backup Full NO LAB_SQL01
+BACKUP DATABASE [DB_ALWAYS_ON]
+TO DISK = 'C:\Backup\DB_ALWAYS_ON_FULL.bak'
+WITH
+    INIT,
+    COMPRESSION,
+    CHECKSUM,
+    STATS = 10;
+GO
+
+-- > Backup Log
+BACKUP LOG [DB_ALWAYS_ON]
+TO DISK = 'C:\Backup\DB_ALWAYS_ON_LOG.trn'
+WITH
+    INIT,
+    COMPRESSION,
+    CHECKSUM,
+    STATS = 10;
+GO
+
+-- > Restaurar o FULL no LAB-SQL02
+RESTORE FILELISTONLY
+FROM DISK = 'C:\Backup\DB_ALWAYS_ON_FULL.bak';
+GO
+-- > Atenção para NORECOVERY e o banco vai ficar em Restoring...
+RESTORE DATABASE [DB_ALWAYS_ON]
+FROM DISK = 'C:\Backup\DB_ALWAYS_ON_FULL.bak'
+WITH
+    NORECOVERY,
+    REPLACE,
+    STATS = 10;
+GO
+-- > Restaurar o backup de LOG
+RESTORE LOG [DB_ALWAYS_ON]
+FROM DISK = 'C:\Backup\DB_ALWAYS_ON_LOG.trn'
+WITH
+    NORECOVERY,
+    STATS = 10;
+GO
+
+-- >volte para o SSMS conectado ao LAB-SQL01:
+
+Object Explorer
+   ↓
+Always On High Availability
+   ↓
+Availability Groups
+   ↓
+botão direito
+   ↓
+New Availability Group Wizard...
+
+
+-- > Validar o estado real do AG
+
+SELECT
+    ag.name AS AvailabilityGroup,
+    ar.replica_server_name AS Replica,
+    ars.role_desc AS Role,
+    ars.connected_state_desc AS ConnectionState,
+    ars.synchronization_health_desc AS Health,
+    ar.availability_mode_desc AS AvailabilityMode,
+    ar.failover_mode_desc AS FailoverMode
+FROM sys.availability_groups AS ag
+JOIN sys.availability_replicas AS ar
+    ON ag.group_id = ar.group_id
+JOIN sys.dm_hadr_availability_replica_states AS ars
+    ON ar.replica_id = ars.replica_id
+WHERE ag.name = N'AG-SQLLAB';
+GO
+
+-- > Validar o Banco
+
+SELECT
+    DB_NAME(database_id) AS DatabaseName,
+    synchronization_state_desc,
+    synchronization_health_desc,
+    is_suspended
+FROM sys.dm_hadr_database_replica_states
+WHERE DB_NAME(database_id) = N'DB_ALWAYS_ON';
+GO
+
+-- > Validar o Listener
+No powershell no LAB-sQL01
+Resolve-DnsName SQL-LISTENER.ALWAYSON.LOCAL
+Test-NetConnection SQL-LISTENER.ALWAYSON.LOCAL -Port 1433
+
+
+
+============================================================================================================================================================
+Neste video:  
+
+-- > Etapa 1 — Validar o ambiente antes de provocar a falha
+-- >> Quem é quem ?
+-- >> Estamos sincornizados ?
+-- >> Como esta o failover (automatico) ?
+-- > Etapa 2 — Acessando o banco.
+-- >> Rodando o script e explicando o Listener
+-- >> Explicando pq. não consigo acessar a tabela do banco.
+
+
+
+ 
+-- > Etapa 1 — Validar o ambiente antes de provocar a falha
+-- >> Quem é quem ?
+ SELECT
+    ar.replica_server_name,
+    ars.role_desc,
+    ars.operational_state_desc,
+    ars.connected_state_desc,
+    ars.synchronization_health_desc
+FROM sys.dm_hadr_availability_replica_states ars
+JOIN sys.availability_replicas ar
+    ON ars.replica_id = ar.replica_id;
+-- >> Estamos sincornizados ?
+SELECT
+    DB_NAME(drs.database_id) AS DatabaseName,
+    ar.replica_server_name,
+    drs.synchronization_state_desc,
+    drs.synchronization_health_desc
+FROM sys.dm_hadr_database_replica_states drs
+JOIN sys.availability_replicas ar
+    ON drs.replica_id = ar.replica_id;
+-- >> Como esta o failover (automatico) ?
+SELECT
+    replica_server_name,
+    availability_mode_desc,
+    failover_mode_desc,
+    secondary_role_allow_connections_desc
+FROM sys.availability_replicas;
+
+-- > Etapa 2 — Acessando o banco.
+
+-- >> Dando acesso ao administrator@ALWAYSON (administrador do dominio ao Banco)
+
+No lab_sql01 eu do acesso ao banco ao administrador do dominio mas não faço isso no lab_sql02 
+quando o administrador do dominio tentar grava depois do failover automatico vai funcionar ?
+você precisa lembrar que o Availability Group sincroniza o banco de dados, mas não sincroniza os logins da instância.
+
+Se eu criar uma triggre por exemplo essa trigre vai ser sincronizada no outro servidor ?
+Sim, isso vale também para objetos que pertencem ao banco, 
+como tabelas, views, procedures, functions, triggers, índices, usuários do banco e alterações de sche
+
+
+-- >> Instalando o utilitario sqlcmd.exe 
+
+-- >> Rodando o script e explicando o Listener
+vamos testar se chegamos no banco atraves do listner 
+ping SQL-LISTENER.ALWAYSON.LOCAL
+
+-- >> Rodando o script
+PS C:\temp> .\Inserir_Teste_AlwaysOn.bat
+
+
+
+-- >> Explicando o acesso ao Banco.
+
+             AG-SQLLAB
+                 │
+        ┌────────┴────────┐
+        │                 │
+   LAB-SQL01          LAB-SQL02
+    PRIMARY            SECONDARY
+       │                  │
+       │   sincroniza →   │
+       │                  │
+ DB_ALWAYS_ON        DB_ALWAYS_ON
+ SYNCHRONIZED        SYNCHRONIZED
+ leitura/escrita      leitura ?
+ 
+ 
+ 
+ 
+--> Como estao os servidores ?
+
+SELECT
+    ar.replica_server_name,
+    ars.role_desc,
+    ars.connected_state_desc,
+    ars.synchronization_health_desc,
+    DB_NAME(drs.database_id) AS Banco,
+    drs.synchronization_state_desc,
+    drs.synchronization_health_desc,
+    drs.is_suspended
+FROM sys.dm_hadr_availability_replica_states ars
+JOIN sys.availability_replicas ar
+    ON ars.replica_id = ar.replica_id
+LEFT JOIN sys.dm_hadr_database_replica_states drs
+    ON ars.replica_id = drs.replica_id;
+GO
+
+SELECT
+    replica_server_name,
+    availability_mode_desc,
+    failover_mode_desc
+FROM sys.availability_replicas;
+GO
+
+--> Estão sincronizados ?
+SELECT
+    replica_server_name,
+    availability_mode_desc,
+    failover_mode_desc
+FROM sys.availability_replicas;
+GO
+
+--> O End point esta funcionando ?
+SELECT
+    name,
+    type_desc,
+    state_desc,
+    connection_auth_desc
+FROM sys.database_mirroring_endpoints;
+GO
+
+SELECT
+    ep.name AS Endpoint,
+    sp.name AS Login,
+    perm.permission_name,
+    perm.state_desc
+FROM sys.server_permissions AS perm
+JOIN sys.endpoints AS ep
+    ON perm.major_id = ep.endpoint_id
+JOIN sys.server_principals AS sp
+    ON perm.grantee_principal_id = sp.principal_id
+WHERE ep.name = 'Hadr_endpoint';
+GO
+
+-- > FORÇANDO A FALHA 
+
+Pq. O Failover funcionou da primeira vez que realizamos a parada do Sql Server e da segunda (Failback),não funcionou ?
+Explicando :
+Failover é a transferência da operação para outra réplica diante de uma falha ou manutenção. 
+Failback é o retorno planejado da operação para a réplica original depois que ela foi recuperada e está novamente sincronizada.
+
+Vamos consultar os logs.
+
+
+PS C:\WINDOWS\system32> Get-ClusterResource  Where-Object OwnerGroup -eq "AG-SQLLAB"  Format-Table Name,ResourceType,State,OwnerNode -AutoSize
+
+Name                    ResourceType                    State OwnerNode
+----                    ------------                    ----- ---------
+AG-SQLLAB               SQL Server Availability Group  Failed LAB-SQL02
+AG-SQLLAB_192.168.1.124 IP Address                     Online LAB-SQL02
+AG-SQLLAB_FSShare       SQL Server FILESTREAM Share   Offline LAB-SQL02
+AG-SQLLAB_SQL-LISTENER  Network Name                   Online LAB-SQL02
+
+
+PS C:\WINDOWS\system32> Get-ClusterLog -Node LAB-SQL02 -Destination C:\TEMP
+
+Mode                 LastWriteTime         Length Name
+----                 -------------         ------ ----
+-a----        16/09/2026     20:24       33114092 LAB-SQL02_Cluster.log
+
+
+PS C:\WINDOWS\system32> Get-ChildItem C:\TEMP\*Cluster*.log Select-Object Name,Length,LastWriteTime
+
+Name                    Length LastWriteTime
+----                    ------ -------------
+LAB-SQL01_Cluster.log   145412 15/09/2026 04:29:09
+LAB-SQL02_Cluster.log 33114092 16/09/2026 20:24:58
+
+
+PS C:\WINDOWS\system32> Get-ClusterGroup "AG-SQLLAB" Format-List Name,State,OwnerNode,FailoverThreshold,FailoverPeriod
+
+Name              : AG-SQLLAB
+State             : Failed
+OwnerNode         : LAB-SQL02
+FailoverThreshold : 4294967295
+FailoverPeriod    : 6
+
+
+
+													A final o que aconteceu ????
+													
+Durante nosso primeiro teste, o LAB-SQL01 ficou indisponível e o WSFC realizou corretamente o failover automático, promovendo o LAB-SQL02 para Primary.
+
+Depois que o LAB-SQL01 retornou ao ambiente, provocamos uma segunda falha, desta vez parando o serviço SQL Server do LAB-SQL02.
+
+O WSFC detectou corretamente a indisponibilidade e registrou no Cluster.log que o recurso AG-SQLLAB estava causando uma tentativa de failover.
+
+Entretanto, o próprio log registra a mensagem "Not failing over group AG-SQLLAB", juntamente com um `failoverCount` igual a 2 e o horário do failover anterior.
+
+O primeiro failover havia ocorrido às 17:46 e a segunda falha ocorreu às 23:22, aproximadamente 5 horas e 36 minutos depois. Como o grupo estava configurado com um `FailoverPeriod` de 6 horas, a nova ocorrência ainda estava dentro da janela de contabilização utilizada pelo WSFC.
+
+Por esse motivo, o cluster não realizou novamente o failover do grupo e o recurso AG-SQLLAB terminou no estado Failed.
+
+Esse teste demonstra que configurar as réplicas do SQL Server como SYNCHRONOUS_COMMIT e AUTOMATIC não significa que o WSFC realizará um número ilimitado de failovers consecutivos. O cluster também possui mecanismos de controle destinados a evitar sucessivas alternâncias de um grupo que apresenta falhas recorrentes.
+
+
+														Voltando com o ambiente
+														
+No LAB-SQL02:
+
+PS C:\WINDOWS\system32> Start-Service MSSQLSERVER
+
+PS C:\WINDOWS\system32> Get-Service MSSQLSERVER  Select-Object Name,Status,StartType
+Status   Name               DisplayName
+------   ----               -----------
+Running  MSSQLSERVER        SQL Server (MSSQLSERVER)
+
+PS C:\WINDOWS\system32> Get-ClusterGroup "AG-SQLLAB" Format-List Name,State,OwnerNode
+Name      : AG-SQLLAB
+State     : Online
+OwnerNode : LAB-SQL02
+
+
+No LAB-SQL01:
+
+/* Esse é nosso failback planejado. 
+ Tecnicamente, o SQL Server executará um novo failover, 
+ desta vez iniciado de forma controlada para devolver o papel de PRIMARY ao LAB-SQL01. */ 
+
+ALTER AVAILABILITY GROUP [AG-SQLLAB] FAILOVER;
+GO
+
+
+/* Esse é para permitir que o secundario realize select (somente read). 
+ALTER AVAILABILITY GROUP [AG-SQLLAB]
+MODIFY REPLICA ON N'LAB-SQL02'
+WITH (
+    SECONDARY_ROLE (
+        ALLOW_CONNECTIONS = READ_ONLY
+    )
+);
+GO
+
+Para conectar pelo SSMS, use:
+ApplicationIntent=ReadOnly
+
+
+/* Esse é para permitir que o secundario realize Backup . 
+ALTER AVAILABILITY GROUP [AG-SQLLAB]
+SET (
+    AUTOMATED_BACKUP_PREFERENCE = SECONDARY
+);
+GO
+
+Aqui existe um detalhe muito importante: essa configuração não impede tecnicamente um BACKUP no primário.
+Ela informa aos jobs/rotinas de backup que a réplica secundária é a preferida.
