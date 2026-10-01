@@ -1,2 +1,2 @@
 # SQLServer
-Scripts SQL Server
+DBA NA PRATICA - SQLServer
