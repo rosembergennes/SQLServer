@@ -1,0 +1,60 @@
+Windows Server 2022
+Configuração de comunicação e compartilhamento no WORKGROUP
+Servidor: 192.168.1.170  |  Cliente: 192.168.1.22
+Executar os comandos abaixo no PowerShell como administrador do servidor 192.168.1.170.
+1. Habilitar descoberta de rede
+Host: 192.168.1.170
+Enable-NetFirewallRule -DisplayGroup "Network Discovery"
+Habilita as regras de descoberta de rede.
+2. Habilitar compartilhamento de arquivos e impressoras no perfil privado
+Host: 192.168.1.170
+Get-NetFirewallRule -DisplayGroup "File and Printer Sharing" | Where-Object {$_.Profile -eq "Private"} | Enable-NetFirewallRule
+Habilita as regras específicas do perfil Private.
+3. Permitir PING IPv4
+Host: 192.168.1.170
+Enable-NetFirewallRule -Name "FPS-ICMP4-ERQ-In"
+Habilita a entrada de solicitações ICMP Echo IPv4.
+4. Habilitar SMB
+Host: 192.168.1.170
+Enable-NetFirewallRule -Name "FPS-SMB-In-TCP"
+Permite entrada SMB pela porta TCP 445, conforme o perfil e escopo da regra.
+5. Criar pasta
+Host: 192.168.1.170
+New-Item -Path "C:\TODOS" -ItemType Directory -Force
+Cria a pasta para compartilhamento.
+ 
+6. Conceder controle total NTFS
+Host: 192.168.1.170
+icacls "C:\TODOS" /grant "Everyone:(OI)(CI)F" /T
+Concede controle total ao grupo Everyone, com herança para arquivos e subpastas.
+7. Criar compartilhamento (somente se não existir)
+Host: 192.168.1.170
+New-SmbShare -Name "TODOS" -Path "C:\TODOS" -FullAccess "Everyone"
+Cria o compartilhamento SMB com controle total para Everyone. No ambiente original o compartilhamento já existia.
+8. Ajustar compartilhamento existente (alternativa ao passo 7)
+Host: 192.168.1.170
+Grant-SmbShareAccess -Name "TODOS" -AccountName "Everyone" -AccessRight Full -Force
+Concede controle total no compartilhamento existente.
+9. Criar usuário local
+Host: 192.168.1.170
+net user remoto * /add
+Cria o usuário e solicita a senha interativamente.
+10. Adicionar ao grupo Administrators
+Host: 192.168.1.170
+net localgroup Administrators remoto /add
+Concede privilégios administrativos locais. Não é necessário para acesso apenas à pasta.
+ 
+Acesso ao compartilhamento
+Host: 192.168.1.22
+No Explorador de Arquivos, informe:
+\\192.168.1.170\TODOS
+Usuário: WIN-G7HG3CJ4KJH\remoto
+Senha: definida no passo 9.
+Observações
+•	Comandos de verificação e tentativas incorretas omitidos.
+•	Os passos 9 e 10 separam o comando combinado apresentado anteriormente; execução não confirmada.
+•	A criação do usuário alternativo acesso foi sugerida anteriormente, mas não confirmada; foi substituída pelo usuário remoto solicitado posteriormente.
+•	A execução do passo 8 também não foi confirmada.
+•	A porta 445 foi validada com sucesso. O acesso autenticado à pasta ainda não foi confirmado.
+•	As permissões Everyone e a criação de administrador são destinadas ao laboratório; não equivalem a acesso anônimo.
+•	Configurações persistem após reinicialização normal, salvo alterações ou políticas que as sobrescrevam.
